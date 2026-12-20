@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""CI-only receiver evidence during a live MAIN + CDN fence. Never settle bytes."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments/xray-dataplane-fence"))
+import test_xray_patched_fence as lab
+
+LOCAL = "127.0.0.1"
+ALIASES = (lab.EMAIL_A, lab.EMAIL_A_CDN)
+TAGS = ("vless-share", "vless-cdn")
+LIMIT = 8 * 1024 * 1024
+
+
+def configs(port):
+    # Allocate distinct ports before either process starts.
+    ports = set()
+    while len(ports) < 6:
+        ports.add(lab.reserve_port())
+    api, main, cdn, *socks = sorted(ports)
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    server = {
+        "api": {"tag": "stats-api", "services": ["StatsService"]}, "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}},
+        "inbounds": [{"listen": LOCAL, "port": api, "protocol": "dokodemo-door",
+                      "tag": "stats", "settings": {"address": LOCAL, "port": api, "network": "tcp"}}],
+        "outbounds": [{"protocol": "freedom", "tag": "direct", "settings": {"finalRules": [
+            {"action": "allow", "network": "tcp", "ip": [LOCAL + "/32"], "port": str(port)}]}}],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["stats"], "outboundTag": "stats-api"}]},
+    }
+    for i, listen in enumerate((main, cdn)):
+        clients = [{"id": a, "email": ALIASES[i], "level": 0}]
+        if i == 0:
+            clients.append({"id": b, "email": lab.EMAIL_B, "level": 0})
+        server["inbounds"].append({"tag": TAGS[i], "listen": LOCAL, "port": listen,
+                                   "protocol": "vless", "settings": {"decryption": "none", "clients": clients}})
+    client = {"inbounds": [], "outbounds": [], "routing": {"rules": []}}
+    for i, (listen, remote, user) in enumerate(zip(socks, (main, cdn, main), (a, a, b))):
+        incoming, outgoing = f"socks-{i}", f"route-{i}"
+        client["inbounds"].append({"tag": incoming, "listen": LOCAL, "port": listen,
+                                   "protocol": "socks", "settings": {"auth": "noauth", "udp": False}})
+        client["outbounds"].append({"tag": outgoing, "protocol": "vless", "settings": {"vnext": [
+            {"address": LOCAL, "port": remote, "users": [{"id": user, "encryption": "none"}]}]}})
+        client["routing"]["rules"].append({"type": "field", "inboundTag": [incoming], "outboundTag": outgoing})
+    return server, client, api, socks
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def read_exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        block = sock.recv(count - len(data))
+        assert block, "premature EOF"
+        data.extend(block)
+    return bytes(data)
+
+
+def probe(local, peer):
+    payload = os.urandom(128)
+    local.sendall(payload)
+    assert read_exact(peer, len(payload)) == payload
+    peer.sendall(payload)
+    assert read_exact(local, len(payload)) == payload
+
+
+def send(sock, data, done):
+    for pos in range(0, len(data), 8192):
+        if done.wait(.004):
+            return
+        try:
+            sock.sendall(data[pos:pos + 8192])
+        except (BrokenPipeError, ConnectionResetError):
+            return
+    raise AssertionError("traffic budget exhausted before fence")
+
+
+def receive(sock, data, ready):
+    # Count only actual bytes read, including any queued before close.
+    total = 0
+    while True:
+        try:
+            chunk = sock.recv(16384)
+        except ConnectionResetError:
+            break
+        if not chunk:
+            break
+        assert chunk == data[total:total + len(chunk)], "corrupt or reordered prefix"
+        total += len(chunk)
+        if total >= 32768:
+            ready.set()
+    return total
+
+
+def exercise(binary, root, stack):
+    listener = stack.enter_context(socket.socket())
+    listener.bind((LOCAL, 0))
+    listener.listen(4)
+    listener.settimeout(8)
+    port = listener.getsockname()[1]
+    server, client, api, socks = configs(port)
+    control = root / "drain.sock"
+    processes = []
+    for name, cfg in (("server", server), ("client", client)):
+        path = root / (name + ".json")
+        path.write_text(json.dumps(cfg))
+        env = os.environ.copy()
+        env.pop("XMESH_EXPERIMENTAL_DRAIN", None)
+        if name == "server":
+            env.update(XMESH_EXPERIMENTAL_DRAIN="1", XMESH_EXPERIMENTAL_SCOPED_INBOUNDS=",".join(TAGS),
+                       XMESH_EXPERIMENTAL_DRAIN_SOCKET=str(control), XMESH_EXPERIMENTAL_OBSERVED_DIR=str(root))
+        proc = subprocess.Popen([binary, "run", "-config", str(path)], env=env, stdout=subprocess.DEVNULL)
+        stack.callback(stop, proc)
+        processes.append(proc)
+        if name == "server":
+            lab.await_socket(control, proc)
+            assert control.stat().st_mode & 0o077 == 0
+
+    pairs = []
+    for local_port in socks:
+        local = stack.enter_context(lab.raw_connect_socks(local_port, port, LOCAL))
+        local.sendall(b"X")
+        peer = stack.enter_context(listener.accept()[0])
+        peer.settimeout(8)
+        assert read_exact(peer, 1) == b"X"
+        probe(local, peer)
+        pairs.append((local, peer))
+
+    # Concurrent writes in opposite directions for the same billing identity.
+    # User B remains live across both the first fence and the replay.
+    done = threading.Event()
+    revocation = str(uuid.uuid4())
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        flows = []
+        try:
+            for tx, rx in (pairs[0], pairs[1][::-1]):
+                data = os.urandom(LIMIT)
+                ready = threading.Event()
+                flows.append((ready, pool.submit(send, tx, data, done), pool.submit(receive, rx, data, ready)))
+            assert all(event.wait(5) for event, _, _ in flows)
+            prior = [lab.query_direction_counters(binary, api, alias) for alias in ALIASES]
+            assert all(not tx.done() and not rx.done() for _, tx, rx in flows)
+            proof = lab.request_fence(control, lab.EMAIL_A, revocation)
+        finally:
+            done.set()
+        for _, tx, _ in flows:
+            tx.result(timeout=8)
+        received = [rx.result(timeout=9) for _, _, rx in flows]
+
+    assert proof["fenced"] and proof["drained"] and proof["active"] == 0
+    assert proof["finalMeterVerified"] is False and proof["refundable"] is False
+    cp = proof["observedCheckpoint"]
+    assert lab.verify_live_runtime(cp, processes[0].pid)
+    assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
+    assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
+    journal = root / ("observed-" + hashlib.sha256(lab.EMAIL_A_USER_KEY.encode()).hexdigest() + ".json")
+    original = journal.read_bytes()
+    assert json.loads(original) == cp
+    rows = cp["inboundMeters"]
+    assert sorted(row["email"] for row in rows) == sorted(ALIASES)
+    for direction in ("uplinkBytes", "downlinkBytes"):
+        assert sum(row[direction] for row in rows) == cp[direction]
+    for i, alias in enumerate(ALIASES):
+        row = next(item for item in rows if item["email"] == alias)
+        direction = ("uplink", "downlink")[i]
+        charge = row[direction + "Bytes"]
+        # The handshake sent one byte up, followed by a 128-byte echo in both directions.
+        delivered = received[i] + (129 if i == 0 else 128)
+        assert 32768 <= received[i] <= LIMIT
+        assert prior[i][direction] <= charge and delivered <= charge, (alias, delivered, charge)
+        print(f"NONFINAL {direction} received={delivered} charged={charge} gap={charge-delivered}")
+    for _ in range(3):
+        probe(*pairs[2])
+        for row in rows:
+            assert lab.query_direction_counters(binary, api, row["email"]) == {
+                key: row[key + "Bytes"] for key in ("uplink", "downlink")}
+    replay = lab.request_fence(control, lab.EMAIL_A, revocation)
+    assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
+    assert replay["finalMeterVerified"] is False and replay["refundable"] is False
+    probe(*pairs[2])
+    assert all(p.poll() is None for p in processes)
+    print("PASS: live two-alias drain, receiver prefixes, stable replay, second user isolated, no refund")
+
+
+if __name__ == "__main__":
+    if not (__debug__ and os.getenv("GITHUB_ACTIONS") == "true" and
+            os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
+            os.getenv("XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT") == "1"):
+        raise SystemExit("disposable hosted run only")
+    with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
+        exercise(sys.argv[1], Path(directory), stack)

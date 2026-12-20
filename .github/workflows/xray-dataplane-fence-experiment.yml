@@ -11,6 +11,7 @@ on:
       - 'deploy/install-metered-services.sh'
       - 'experiments/xray-dataplane-fence/**'
       - 'tests/quota_v2_meter_delivery_test.go.txt'
+      - 'tests/quota_v2_live_receiver_drain.py'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
   push:
@@ -25,6 +26,7 @@ on:
       - 'deploy/install-metered-services.sh'
       - 'experiments/xray-dataplane-fence/**'
       - 'tests/quota_v2_meter_delivery_test.go.txt'
+      - 'tests/quota_v2_live_receiver_drain.py'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
 permissions:
@@ -110,6 +112,10 @@ jobs:
         env:
           XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT: "1"
         run: python3 experiments/xray-dataplane-fence/test_xray_patched_fence.py /tmp/xmesh-xray-fence-experiment
+      - name: Compare live MAIN and CDN receiver prefixes through a user fence
+        env:
+          XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT: "1"
+        run: timeout 100s python3 tests/quota_v2_live_receiver_drain.py /tmp/xmesh-xray-fence-experiment
       - name: Verify VLESS UDP and XUDP user fencing on real Xray
         env:
           XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT: "1"
