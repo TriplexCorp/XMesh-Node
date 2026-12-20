@@ -2,7 +2,6 @@ package dispatcher
 
 import (
 	"errors"
-	"io"
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -64,72 +63,5 @@ func TestExperimentalQuotaDeniedWriteDoesNotReachDownstream(t *testing.T) {
 	if err := write(1); !errors.As(err, &denied) || sink.delivered != 9 || counter.charged != 9 {
 		t.Fatalf("exhausted budget forwarded another byte: err=%v delivered=%d charged=%d",
 			err, sink.delivered, counter.charged)
-	}
-}
-
-// A charge reserves the entire write before it reaches the transport. Even
-// after WriteMultiBuffer returns, that charge cannot prove how much arrived.
-// Use a synchronous pipe so the reader controls the exact cutoff without sleeps.
-func TestExperimentalMeterChargeIsNotDelivery(t *testing.T) {
-	const payload = "123456789"
-	for _, tc := range []struct {
-		name   string
-		cutoff int
-		split  bool
-	}{
-		{"complete", 9, false},
-		{"partial", 4, false},
-		{"closed", 0, false},
-		{"complete-vector", 9, true},
-		{"partial-vector", 4, true},
-		{"closed-vector", 0, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reader, out := io.Pipe()
-			defer reader.Close()
-			defer out.Close()
-			counter := &experimentalWriterCounter{limit: int64(len(payload))}
-			writer := &SizeStatWriter{
-				Counter: counter, Writer: buf.NewWriter(out),
-				ExperimentalEmail: "xmesh-u1--vless-main", ExperimentalDirection: "downlink",
-			}
-
-			parts := []string{payload}
-			if tc.split {
-				parts = []string{payload[:2], payload[2:]}
-			}
-			var mb buf.MultiBuffer
-			for _, part := range parts {
-				b := buf.New()
-				copy(b.Extend(int32(len(part))), part)
-				mb = append(mb, b)
-			}
-			result := make(chan error, 1)
-			go func() {
-				err := writer.WriteMultiBuffer(mb)
-				out.CloseWithError(err)
-				result <- err
-			}()
-
-			got := make([]byte, tc.cutoff)
-			n, readErr := io.ReadFull(reader, got)
-			cut := errors.New("test receiver stopped accepting bytes")
-			reader.CloseWithError(cut)
-			writeErr := <-result
-			if readErr != nil || n != tc.cutoff || string(got) != payload[:tc.cutoff] {
-				t.Fatalf("receiver got %q (%d bytes), err=%v", got, n, readErr)
-			}
-			if tc.cutoff < len(payload) {
-				if !errors.Is(writeErr, cut) {
-					t.Fatalf("incomplete write lost receiver error: %v", writeErr)
-				}
-			} else if writeErr != nil {
-				t.Fatalf("full write failed: %v", writeErr)
-			}
-			if counter.charged != int64(len(payload)) {
-				t.Fatalf("conservative charge changed: charged=%d received=%d", counter.charged, n)
-			}
-			t.Logf("charged=%d received=%d", counter.charged, n)
-		})
 	}
 }

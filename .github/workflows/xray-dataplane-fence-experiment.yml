@@ -10,6 +10,7 @@ on:
       - 'bootstrap.sh'
       - 'deploy/install-metered-services.sh'
       - 'experiments/xray-dataplane-fence/**'
+      - 'tests/quota_v2_meter_delivery_test.go.txt'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
   push:
@@ -23,6 +24,7 @@ on:
       - 'bootstrap.sh'
       - 'deploy/install-metered-services.sh'
       - 'experiments/xray-dataplane-fence/**'
+      - 'tests/quota_v2_meter_delivery_test.go.txt'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
 permissions:
@@ -62,6 +64,8 @@ jobs:
         run: python3 experiments/xray-dataplane-fence/apply-experiment.py .experimental-xray
       - name: Race-test injected Xray module and build real Xray binary
         run: |
+          # Keep CI-only evidence outside the attested installer patch tree.
+          cp tests/quota_v2_meter_delivery_test.go.txt .experimental-xray/app/dispatcher/quota_v2_meter_delivery_test.go
           cd .experimental-xray
           go test -race ./app/xmeshdrain
           # Validate fsync-before-mutation WAL, crash-visible conservative
