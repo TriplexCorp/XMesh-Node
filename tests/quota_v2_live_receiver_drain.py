@@ -31,13 +31,13 @@ def configs(port):
     api, main, cdn, *socks = sorted(ports)
     a, b = str(uuid.uuid4()), str(uuid.uuid4())
     server = {
-        "api": {"tag": "stats-api", "services": ["StatsService"]}, "stats": {},
+        "api": {"tag": "xmesh_stats_api", "services": ["StatsService"]}, "stats": {},
         "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}},
         "inbounds": [{"listen": LOCAL, "port": api, "protocol": "dokodemo-door",
-                      "tag": "stats", "settings": {"address": LOCAL, "port": api, "network": "tcp"}}],
+                      "tag": "xmesh_stats_in", "settings": {"address": LOCAL, "port": api, "network": "tcp"}}],
         "outbounds": [{"protocol": "freedom", "tag": "direct", "settings": {"finalRules": [
             {"action": "allow", "network": "tcp", "ip": [LOCAL + "/32"], "port": str(port)}]}}],
-        "routing": {"rules": [{"type": "field", "inboundTag": ["stats"], "outboundTag": "stats-api"}]},
+        "routing": {"rules": [{"type": "field", "inboundTag": ["xmesh_stats_in"], "outboundTag": "xmesh_stats_api"}]},
     }
     for i, listen in enumerate((main, cdn)):
         clients = [{"id": a, "email": ALIASES[i], "level": 0}]
