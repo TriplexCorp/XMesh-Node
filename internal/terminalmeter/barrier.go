@@ -63,6 +63,7 @@ type userState struct {
 	done chan struct{}
 	doneClosed bool
 	overflow bool
+	invalidWrite bool
 }
 
 // Registry is scoped to ONE process incarnation; it is not a cross-restart
@@ -77,13 +78,14 @@ func New() *Registry {
 }
 
 // Session is a physical user stream that must be registered BEFORE it can
-// transfer a byte. Finish must execute only AFTER all attributable writers
-// have finished accounting and the transport has stopped.
+// transfer a byte. Finish must follow all manual
+// accounting. Wrapped writers retain a slot until their I/O returns.
 type Session struct {
 	registry *Registry
 	user *userState
 	cancel func()
 	finished bool
+	pending int
 }
 
 // Admit is atomic with FenceAndWait. A stream with another reservation or
@@ -120,10 +122,16 @@ func (s *Session) Account(up, down uint64) error {
 	r := s.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s.finished {
+	if _, active := s.user.sessions[s]; !active || s.finished {
 		return ErrFinished
 	}
-	u := s.user
+	return s.user.accountLocked(up, down)
+}
+
+func (u *userState) accountLocked(up, down uint64) error {
+	if u.invalidWrite {
+		return ErrInvalidWrite
+	}
 	if u.overflow || math.MaxUint64-u.bytes.Uplink < up ||
 		math.MaxUint64-u.bytes.Downlink < down {
 		u.overflow = true
@@ -134,17 +142,25 @@ func (s *Session) Account(up, down uint64) error {
 	return nil
 }
 
-// Finish signals completion AFTER the final counted transfer and transport
-// shutdown. Calling it twice cannot create extra bytes or prematurely close
-// another stream's barrier.
+// Finish seals the session against new writes and manual accounting.
+// Existing tracked writes may complete later. Repeated calls are harmless.
 func (s *Session) Finish() {
 	r := s.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s.finished {
+	if _, active := s.user.sessions[s]; !active || s.finished {
 		return
 	}
 	s.finished = true
+	s.completeLocked()
+}
+
+// A transport close may race a blocked Write. Keep the session registered
+// until every tracked result has been applied under the same lock.
+func (s *Session) completeLocked() {
+	if !s.finished || s.pending != 0 {
+		return
+	}
 	delete(s.user.sessions, s)
 	if s.user.fenced && len(s.user.sessions) == 0 && !s.user.doneClosed {
 		close(s.user.done)
@@ -202,8 +218,8 @@ func (r *Registry) FenceAndWait(ctx context.Context, scope Scope) (Observation, 
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if u.overflow {
-		return Observation{}, ErrOverflow
+	if err := u.meterErrorLocked(); err != nil {
+		return Observation{}, err
 	}
 	return observation(u), nil
 }
@@ -221,6 +237,9 @@ func (r *Registry) Inspect(scope Scope) (Observation, error) {
 	}
 	if u.scope != scope {
 		return Observation{}, ErrScopeMismatch
+	}
+	if err := u.meterErrorLocked(); err != nil {
+		return Observation{}, err
 	}
 	return observation(u), nil
 }

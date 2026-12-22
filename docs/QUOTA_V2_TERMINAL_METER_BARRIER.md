@@ -40,6 +40,34 @@ claiming Xray's physical dataplane has been modified:
    type-level limitation prevents a demo registry from pretending to be a
    durable, independently validated final Xray meter.
 
+## Tracking in-flight writes in the reference registry
+
+Wrap the single accounting boundary in `Session.UplinkWriter(dst)` or
+`Session.DownlinkWriter(dst)` before starting I/O. Never call `Account` on
+the same bytes. The manual path remains available for legacy adapters and
+cannot discover unregistered writes. The wrapper registers under the fence
+lock, releases it during I/O and applies the returned prefix under the lock.
+After a fence, a new wrapped write fails before reaching the destination.
+After `Finish`, the session remains active until its last registered write
+returns. If a writer hangs, use a bounded context and keep the reserve held.
+
+A partial result with an error contributes exactly the accepted prefix.
+An impossible count or a writer panic invalidates the observation. A panic
+still propagates. Read the error from both `Inspect` and `FenceAndWait`
+before considering any counters. Run `go test -race ./internal/terminalmeter`
+to exercise concurrent directions, early close, replay and a synchronous
+pipe whose peer reads 137 of 4096 bytes.
+
+The measurement boundary matters. A synchronous pipe can report a short
+write. TCP can accept the entire buffer while the receiving application
+reads only a prefix. In the disposable Node #247 test the two resets per
+direction leave 4096 + 3959 bytes unread. In the Nexus #605 lab the receiver
+can still consume queued bytes after a verified process stop. Neither a gap
+nor a match justifies a credit. On a counter integrity rejection preserve
+the taint marker and journal for diagnosis, keep the hold and never reset
+counters to manufacture a clean observation. Fresh processes in this test
+are independent disposable trials only.
+
 ## Xray integration required before a REAL final meter
 
 Review the **pinned upstream release**, not only upstream `main`:
