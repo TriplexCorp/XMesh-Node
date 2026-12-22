@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -111,7 +112,41 @@ def receive(sock, data, ready):
     return total
 
 
-def exercise(binary, root, stack):
+def interrupted_prefix(local_port, listener, direction, consumed):
+    # A transport can accept the full write even if the application stops
+    # consuming bytes. Keep this stream separate from the live fence probes.
+    port = listener.getsockname()[1]
+    with lab.raw_connect_socks(local_port, port, LOCAL) as local:
+        # Force the SOCKS route to connect before testing the reverse path.
+        local.sendall(b"X")
+        with listener.accept()[0] as peer:
+            peer.settimeout(5)
+            assert read_exact(peer, 1) == b"X"
+            tx, rx = (local, peer) if direction == "uplink" else (peer, local)
+            payload = os.urandom(4096)
+            tx.sendall(payload)
+            assert read_exact(rx, consumed) == payload[:consumed]
+            unread = payload[consumed:]
+            deadline = time.monotonic() + 5
+            while True:
+                queued = rx.recv(len(unread), socket.MSG_PEEK)
+                assert queued and unread.startswith(queued)
+                if queued == unread:
+                    break
+                assert time.monotonic() < deadline, "tail never reached receiver"
+                time.sleep(.005)
+            # Linux abortive close discards the queued suffix. MSG_PEEK
+            # observes it without moving the application read position.
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            rx.close()
+            try:
+                assert tx.recv(1) == b"", "unexpected data after receiver reset"
+            except ConnectionResetError:
+                pass
+            return len(unread)
+
+
+def exercise(binary, root, stack, *, resets):
     listener = stack.enter_context(socket.socket())
     listener.bind((LOCAL, 0))
     listener.listen(4)
@@ -144,6 +179,25 @@ def exercise(binary, root, stack):
         assert read_exact(peer, 1) == b"X"
         probe(local, peer)
         pairs.append((local, peer))
+
+    # For each direction independently prove the difference between
+    # a transport precharge and a prefix consumed by the application.
+    gaps = []
+    for i, direction in enumerate(("uplink", "downlink")):
+        gap = 0
+        for consumed in ((0, 137) if resets else ()):
+            before = lab.query_direction_counters(binary, api, ALIASES[i])
+            dropped = interrupted_prefix(socks[i], listener, direction, consumed)
+            after = lab.query_direction_counters(binary, api, ALIASES[i])
+            expected = dict(before)
+            expected["uplink"] += 1  # route marker
+            expected[direction] += 4096
+            assert after == expected, (direction, before, after, expected)
+            assert dropped == 4096 - consumed
+            gap += dropped
+            probe(*pairs[2])
+            print(f"NONFINAL reset {direction} precharged=4096 consumed={consumed} unread={dropped}")
+        gaps.append(gap)
 
     # Concurrent writes in opposite directions for the same billing identity.
     # User B remains live across both the first fence and the replay.
@@ -185,8 +239,11 @@ def exercise(binary, root, stack):
         charge = row[direction + "Bytes"]
         # The handshake sent one byte up, followed by a 128-byte echo in both directions.
         delivered = received[i] + (129 if i == 0 else 128)
+        # Include the two partial streams but never count the peeked suffix.
+        if resets:
+            delivered += 137 + (2 if i == 0 else 0)
         assert 32768 <= received[i] <= LIMIT
-        assert prior[i][direction] <= charge and delivered <= charge, (alias, delivered, charge)
+        assert prior[i][direction] <= charge and delivered + gaps[i] <= charge, (alias, delivered, charge)
         print(f"NONFINAL {direction} received={delivered} charged={charge} gap={charge-delivered}")
     for _ in range(3):
         probe(*pairs[2])
@@ -206,5 +263,6 @@ if __name__ == "__main__":
             os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.getenv("XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT") == "1"):
         raise SystemExit("disposable hosted run only")
-    with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
-        exercise(sys.argv[1], Path(directory), stack)
+    for resets in (False, True):
+        with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
+            exercise(sys.argv[1], Path(directory), stack, resets=resets)
