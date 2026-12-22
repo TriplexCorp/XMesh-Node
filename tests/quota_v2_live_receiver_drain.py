@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -111,7 +112,65 @@ def receive(sock, data, ready):
     return total
 
 
-def exercise(binary, root, stack):
+def interrupted_prefix(local_port, listener, direction, consumed):
+    # A transport can accept the full write even if the application stops
+    # consuming bytes. Keep this stream separate from the live fence probes.
+    port = listener.getsockname()[1]
+    with lab.raw_connect_socks(local_port, port, LOCAL) as local:
+        # Force the SOCKS route to connect before testing the reverse path.
+        local.sendall(b"X")
+        with listener.accept()[0] as peer:
+            peer.settimeout(5)
+            assert read_exact(peer, 1) == b"X"
+            tx, rx = (local, peer) if direction == "uplink" else (peer, local)
+            payload = os.urandom(4096)
+            tx.sendall(payload)
+            assert read_exact(rx, consumed) == payload[:consumed]
+            unread = payload[consumed:]
+            deadline = time.monotonic() + 5
+            while True:
+                queued = rx.recv(len(unread), socket.MSG_PEEK)
+                assert queued and unread.startswith(queued)
+                if queued == unread:
+                    break
+                assert time.monotonic() < deadline, "tail never reached receiver"
+                time.sleep(.005)
+            # Linux abortive close discards the queued suffix. MSG_PEEK
+            # observes it without moving the application read position.
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            rx.close()
+            try:
+                assert tx.recv(1) == b"", "unexpected data after receiver reset"
+            except ConnectionResetError:
+                pass
+            return len(unread)
+
+
+def live_fence(control, revocation, root):
+    # A previously started transport operation can hit the raw counter
+    # after the fence. Recognize only the lab helper's exact HTTP rejection.
+    reason = b"observed checkpoint rejected: unsafe Xray StatsService counter mutation or reset\n"
+    try:
+        return lab.request_fence(control, lab.EMAIL_A, revocation)
+    except AssertionError as exc:
+        response = exc.args[0] if exc.args else None
+        if not isinstance(response, bytearray) or not response.startswith(b"HTTP/1.1 409 Conflict\r\n"):
+            raise
+        if response.partition(b"\r\n\r\n")[2] != reason:
+            raise
+
+    digest = hashlib.sha256(lab.EMAIL_A_USER_KEY.encode()).hexdigest()
+    marker = root / f"taint-{digest}.json"
+    journal = root / f"observed-{digest}.json"
+    assert not journal.exists() and marker.stat().st_mode & 0o077 == 0
+    original = marker.read_bytes()
+    assert json.loads(original) == {"schemaVersion": 1, "canonicalUser": lab.EMAIL_A_USER_KEY}
+    assert lab.request_fence(control, lab.EMAIL_A, revocation, expected_status=409) == reason
+    assert not journal.exists() and marker.read_bytes() == original
+    return None
+
+
+def exercise(binary, root, stack, *, resets):
     listener = stack.enter_context(socket.socket())
     listener.bind((LOCAL, 0))
     listener.listen(4)
@@ -145,6 +204,25 @@ def exercise(binary, root, stack):
         probe(local, peer)
         pairs.append((local, peer))
 
+    # For each direction independently prove the difference between
+    # a transport precharge and a prefix consumed by the application.
+    gaps = []
+    for i, direction in enumerate(("uplink", "downlink")):
+        gap = 0
+        for consumed in ((0, 137) if resets else ()):
+            before = lab.query_direction_counters(binary, api, ALIASES[i])
+            dropped = interrupted_prefix(socks[i], listener, direction, consumed)
+            after = lab.query_direction_counters(binary, api, ALIASES[i])
+            expected = dict(before)
+            expected["uplink"] += 1  # route marker
+            expected[direction] += 4096
+            assert after == expected, (direction, before, after, expected)
+            assert dropped == 4096 - consumed
+            gap += dropped
+            probe(*pairs[2])
+            print(f"NONFINAL reset {direction} precharged=4096 consumed={consumed} unread={dropped}")
+        gaps.append(gap)
+
     # Concurrent writes in opposite directions for the same billing identity.
     # User B remains live across both the first fence and the replay.
     done = threading.Event()
@@ -159,12 +237,18 @@ def exercise(binary, root, stack):
             assert all(event.wait(5) for event, _, _ in flows)
             prior = [lab.query_direction_counters(binary, api, alias) for alias in ALIASES]
             assert all(not tx.done() and not rx.done() for _, tx, rx in flows)
-            proof = lab.request_fence(control, lab.EMAIL_A, revocation)
+            proof = live_fence(control, revocation, root)
         finally:
             done.set()
         for _, tx, _ in flows:
             tx.result(timeout=8)
         received = [rx.result(timeout=9) for _, _, rx in flows]
+
+    if proof is None:
+        probe(*pairs[2])
+        assert all(p.poll() is None for p in processes)
+        print("NONFINAL tainted meter rejected twice without checkpoint, second user isolated")
+        return False
 
     assert proof["fenced"] and proof["drained"] and proof["active"] == 0
     assert proof["finalMeterVerified"] is False and proof["refundable"] is False
@@ -185,8 +269,11 @@ def exercise(binary, root, stack):
         charge = row[direction + "Bytes"]
         # The handshake sent one byte up, followed by a 128-byte echo in both directions.
         delivered = received[i] + (129 if i == 0 else 128)
+        # Include the two partial streams but never count the peeked suffix.
+        if resets:
+            delivered += 137 + (2 if i == 0 else 0)
         assert 32768 <= received[i] <= LIMIT
-        assert prior[i][direction] <= charge and delivered <= charge, (alias, delivered, charge)
+        assert prior[i][direction] <= charge and delivered + gaps[i] <= charge, (alias, delivered, charge)
         print(f"NONFINAL {direction} received={delivered} charged={charge} gap={charge-delivered}")
     for _ in range(3):
         probe(*pairs[2])
@@ -199,6 +286,7 @@ def exercise(binary, root, stack):
     probe(*pairs[2])
     assert all(p.poll() is None for p in processes)
     print("PASS: live two-alias drain, receiver prefixes, stable replay, second user isolated, no refund")
+    return True
 
 
 if __name__ == "__main__":
@@ -206,5 +294,12 @@ if __name__ == "__main__":
             os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.getenv("XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT") == "1"):
         raise SystemExit("disposable hosted run only")
-    with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
-        exercise(sys.argv[1], Path(directory), stack)
+    for resets in (False, True):
+        # Rejection is never a successful meter sample. Require a complete
+        # positive run in a fresh process and journal for each scenario.
+        for attempt in range(3):
+            with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
+                if exercise(sys.argv[1], Path(directory), stack, resets=resets):
+                    break
+        else:
+            raise AssertionError(f"no stable live checkpoint (resets={resets})")
