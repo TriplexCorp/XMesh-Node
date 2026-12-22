@@ -146,6 +146,30 @@ def interrupted_prefix(local_port, listener, direction, consumed):
             return len(unread)
 
 
+def live_fence(control, revocation, root):
+    # A previously started transport operation can hit the raw counter
+    # after the fence. Recognize only the lab helper's exact HTTP rejection.
+    reason = b"observed checkpoint rejected: unsafe Xray StatsService counter mutation or reset\n"
+    try:
+        return lab.request_fence(control, lab.EMAIL_A, revocation)
+    except AssertionError as exc:
+        response = exc.args[0] if exc.args else None
+        if not isinstance(response, bytearray) or not response.startswith(b"HTTP/1.1 409 Conflict\r\n"):
+            raise
+        if response.partition(b"\r\n\r\n")[2] != reason:
+            raise
+
+    digest = hashlib.sha256(lab.EMAIL_A_USER_KEY.encode()).hexdigest()
+    marker = root / f"taint-{digest}.json"
+    journal = root / f"observed-{digest}.json"
+    assert not journal.exists() and marker.stat().st_mode & 0o077 == 0
+    original = marker.read_bytes()
+    assert json.loads(original) == {"schemaVersion": 1, "canonicalUser": lab.EMAIL_A_USER_KEY}
+    assert lab.request_fence(control, lab.EMAIL_A, revocation, expected_status=409) == reason
+    assert not journal.exists() and marker.read_bytes() == original
+    return None
+
+
 def exercise(binary, root, stack, *, resets):
     listener = stack.enter_context(socket.socket())
     listener.bind((LOCAL, 0))
@@ -213,12 +237,18 @@ def exercise(binary, root, stack, *, resets):
             assert all(event.wait(5) for event, _, _ in flows)
             prior = [lab.query_direction_counters(binary, api, alias) for alias in ALIASES]
             assert all(not tx.done() and not rx.done() for _, tx, rx in flows)
-            proof = lab.request_fence(control, lab.EMAIL_A, revocation)
+            proof = live_fence(control, revocation, root)
         finally:
             done.set()
         for _, tx, _ in flows:
             tx.result(timeout=8)
         received = [rx.result(timeout=9) for _, _, rx in flows]
+
+    if proof is None:
+        probe(*pairs[2])
+        assert all(p.poll() is None for p in processes)
+        print("NONFINAL tainted meter rejected twice without checkpoint, second user isolated")
+        return False
 
     assert proof["fenced"] and proof["drained"] and proof["active"] == 0
     assert proof["finalMeterVerified"] is False and proof["refundable"] is False
@@ -256,6 +286,7 @@ def exercise(binary, root, stack, *, resets):
     probe(*pairs[2])
     assert all(p.poll() is None for p in processes)
     print("PASS: live two-alias drain, receiver prefixes, stable replay, second user isolated, no refund")
+    return True
 
 
 if __name__ == "__main__":
@@ -264,5 +295,11 @@ if __name__ == "__main__":
             os.getenv("XMESH_DISPOSABLE_XRAY_PATCH_EXPERIMENT") == "1"):
         raise SystemExit("disposable hosted run only")
     for resets in (False, True):
-        with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
-            exercise(sys.argv[1], Path(directory), stack, resets=resets)
+        # Rejection is never a successful meter sample. Require a complete
+        # positive run in a fresh process and journal for each scenario.
+        for attempt in range(3):
+            with tempfile.TemporaryDirectory(prefix="xmesh-rx-") as directory, ExitStack() as stack:
+                if exercise(sys.argv[1], Path(directory), stack, resets=resets):
+                    break
+        else:
+            raise AssertionError(f"no stable live checkpoint (resets={resets})")
