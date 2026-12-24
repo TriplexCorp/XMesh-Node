@@ -1,0 +1,124 @@
+// CI-only companion to the nonfinal checkpoint. Never used by the installer.
+package xmeshdrain
+
+import (
+    "bytes"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "os"
+    "path/filepath"
+    "reflect"
+    "strings"
+    "sync"
+    "syscall"
+)
+
+const archiveSuffix = ".outcomes"
+const archivePending = ".outcomes-pending-"
+var archiveLock sync.Mutex
+
+type outcomeArchive struct {
+    Version int `json:"version"`
+    Checkpoint observedCheckpoint `json:"checkpoint"`
+    Reads map[string]readerOutcome `json:"reads"`
+    Writes map[string]writerOutcome `json:"writes"`
+    SettlementEligible bool `json:"settlementEligible"`
+}
+
+func (a outcomeArchive) valid() bool {
+    cp:=a.Checkpoint
+    if a.Version!=1 || a.SettlementEligible || !cp.Drained || cp.FinalMeterVerified ||
+        cp.RefundableBytes!=0 || !validObservedInboundMeters(cp) {return false}
+    seen:=0
+    for _,row:=range cp.InboundMeters {
+        for dir,total:=range map[string]uint64{"uplink":row.UplinkBytes,"downlink":row.DownlinkBytes} {
+            key:=rawMeterName(row.Email,dir)
+            r,read:=a.Reads[key]
+            w,write:=a.Writes[key]
+            if read && write {return false}
+            switch {
+            case read:
+                if dir!="uplink" || r.Invalid || r.ClaimedBytes>r.ChargedBytes || r.ChargedBytes!=total {return false}
+            case write:
+                if w.Invalid || w.ReturnedBytes>total || w.UncertainBytes!=total-w.ReturnedBytes {return false}
+            default:
+                if total!=0 {return false}
+                continue
+            }
+            seen++
+        }
+    }
+    return seen==len(a.Reads)+len(a.Writes)
+}
+
+func loadOutcome(path string, cp observedCheckpoint) (outcomeArchive,error) {
+    var a outcomeArchive
+    info,err:=os.Lstat(path)
+    if err!=nil {return a,err}
+    st,ok:=info.Sys().(*syscall.Stat_t)
+    if !ok || !info.Mode().IsRegular() || info.Mode().Perm()!=0600 ||
+        st.Uid!=uint32(os.Geteuid()) || st.Nlink!=1 || info.Size()<1 || info.Size()>65536 {
+        return a,errors.New("unsafe outcome archive")
+    }
+    data,err:=os.ReadFile(path)
+    if err!=nil {return a,err}
+    if json.Unmarshal(data,&a)!=nil || !reflect.DeepEqual(a.Checkpoint,cp) || !a.valid() {
+        return a,errors.New("inconsistent outcome archive")
+    }
+    canonical,err:=json.Marshal(a)
+    if err!=nil || !bytes.Equal(data,append(canonical,10)) {return a,errors.New("noncanonical outcome archive")}
+    return a,nil
+}
+
+// Reject missing or unpaired records. Never import old totals into live counters.
+func checkOutcomeArchives(dir string) error {
+    entries,err:=os.ReadDir(dir)
+    if err!=nil {return err}
+    for _,entry:=range entries {
+        name:=entry.Name()
+        if strings.HasPrefix(name,archivePending) {return errors.New("unfinished outcome publication")}
+        base:=strings.TrimSuffix(name,archiveSuffix)
+        if !strings.HasPrefix(base,"observed-") || !strings.HasSuffix(base,".json") {
+            if base!=name {return errors.New("orphaned outcome archive")}
+            continue
+        }
+        if base!=name {
+            if _,err:=os.Lstat(filepath.Join(dir,base));err!=nil {return err}
+            continue
+        }
+        path:=filepath.Join(dir,base)
+        cp,err:=loadCheckpoint(path)
+        if err!=nil {return err}
+        if checkpointPath(dir,cp.Email)!=path {return errors.New("wrong outcome identity")}
+        if _,err=loadOutcome(path+archiveSuffix,cp);err!=nil {return err}
+    }
+    return nil
+}
+
+func persistOutcome(dir string, snapshot result) error {
+    archiveLock.Lock()
+    defer archiveLock.Unlock()
+    if snapshot.ObservedCheckpoint==nil || !snapshot.Fenced || !snapshot.Drained ||
+        snapshot.Active!=0 || snapshot.FinalMeterVerified || snapshot.Refundable {
+        return errors.New("unsafe outcome state")
+    }
+    a:=outcomeArchive{Version:1,Checkpoint:*snapshot.ObservedCheckpoint,Reads:snapshot.ReaderOutcomes,Writes:snapshot.WriterOutcomes}
+    if !a.valid() {return errors.New("incomplete outcome coverage")}
+    path:=checkpointPath(dir,a.Checkpoint.Email)+archiveSuffix
+    if prior,err:=loadOutcome(path,a.Checkpoint);err==nil {
+        if !reflect.DeepEqual(prior,a) {return errors.New("changed outcome on replay")}
+        return syncFenceDirectory(dir)
+    } else if !os.IsNotExist(err) {return err}
+    data,err:=json.Marshal(a)
+    if err!=nil || len(data)>=65536 {return errors.New("invalid outcome size")}
+    f,err:=os.CreateTemp(dir,archivePending)
+    if err!=nil {return err}
+    if _,err=f.Write(append(data,10));err==nil {err=f.Sync()}
+    closeErr:=f.Close()
+    if err!=nil {return err}
+    if closeErr!=nil {return closeErr}
+    if err=syncFenceDirectory(dir);err!=nil {return err}
+    if err=publishDurableJournal(dir,f.Name(),path);err!=nil {return fmt.Errorf("publish outcome: %w",err)}
+    return nil
+}

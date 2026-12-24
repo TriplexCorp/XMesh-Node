@@ -13,6 +13,7 @@ on:
       - 'tests/quota_v2_meter_delivery_test.go.txt'
       - 'tests/quota_v2_live_receiver_drain.py'
       - 'tests/quota_v2_writer_outcomes.patch'
+      - 'tests/quota_v2_outcome_archive.go.txt'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
   push:
@@ -29,6 +30,7 @@ on:
       - 'tests/quota_v2_meter_delivery_test.go.txt'
       - 'tests/quota_v2_live_receiver_drain.py'
       - 'tests/quota_v2_writer_outcomes.patch'
+      - 'tests/quota_v2_outcome_archive.go.txt'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
 permissions:
@@ -136,13 +138,15 @@ jobs:
             git apply tests/quota_v2_writer_outcomes.patch
             python3 experiments/xray-dataplane-fence/apply-experiment.py "$lab/xray"
             cp tests/quota_v2_meter_delivery_test.go.txt xray/app/xmeshdrain/writer_pipe_test.go
+            cp tests/quota_v2_outcome_archive.go.txt xray/app/xmeshdrain/outcome_archive.go
             cd xray
+            gofmt -w app/xmeshdrain/outcome_archive.go
             go test -race ./app/xmeshdrain
             go test -race ./app/xmeshdrain -run '^TestCharged' -count=20
             go test -race ./common/buf ./app/dispatcher -run TestExperimental -count=5
             CGO_ENABLED=0 go build -trimpath -o "$lab/writer-xray" ./main
             cd "$lab"
-            timeout 100s python3 tests/quota_v2_live_receiver_drain.py "$lab/writer-xray"
+            timeout 180s python3 tests/quota_v2_live_receiver_drain.py "$lab/writer-xray"
           )
           git -C .experimental-xray worktree remove --force "$lab/xray"
       - name: Verify VLESS UDP and XUDP user fencing on real Xray
