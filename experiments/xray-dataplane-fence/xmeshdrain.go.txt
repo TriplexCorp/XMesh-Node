@@ -159,6 +159,7 @@ type userState struct {
     // Count all in-flight per-user metered writes. New writes are rejected
     // atomically once the admission fence is active.
     writes int
+    writerOutcomes map[string]writerOutcome
     // Per exact inbound email + direction; unrelated active traffic cannot
     // authorize a direct StatsService mutation or wrong-direction write.
     meterOps map[string]int
@@ -509,7 +510,47 @@ func completeIfFinishedLocked(id uint64,session *trackedSession) {
     completeUserIfIdleLocked(u)
 }
 
+// ObserveChargedWrite runs only after a successful precharge, inside the
+// BeginMeterWrite/EndMeterWrite interval. MultiBuffer returns no prefix
+// length. On error or panic the entire input length is uncertain. Even a
+// nil error says nothing about the remote application's consumption.
+func ObserveChargedWrite(email,direction string, size int64, downstream func() error) (err error) {
+    if !enabled || email=="" {return downstream()}
+    name:=rawMeterName(email,direction)
+    returned:=false
+    defer func(){
+        gate.Lock()
+        defer gate.Unlock()
+        u:=ensureUser(canonicalMeterUser(email))
+        if u.writes<=0 || u.meterOps[name]<=0 {
+            panic("experimental xmesh drain: write result outside active operation")
+        }
+        if u.writerOutcomes==nil {u.writerOutcomes=make(map[string]writerOutcome)}
+        v:=u.writerOutcomes[name]
+        if size<0 || uint64(size)>^uint64(0)-v.ReturnedBytes-v.UncertainBytes {
+            v.Invalid=true
+        } else if returned && err==nil {
+            v.ReturnedBytes+=uint64(size)
+        } else {
+            v.UncertainBytes+=uint64(size)
+        }
+        u.writerOutcomes[name]=v
+    }()
+    err=downstream()
+    returned=true
+    return err
+}
+
+// Process-local diagnostics only. Never include these in the durable
+// observed checkpoint, signed scope, quota balance or refund decisions.
+type writerOutcome struct {
+    ReturnedBytes uint64 `json:"returnedBytes"`
+    UncertainBytes uint64 `json:"uncertainBytes"`
+    Invalid bool `json:"invalid"`
+}
+
 type result struct {
+    WriterOutcomes map[string]writerOutcome `json:"writerOutcomes,omitempty"`
     Email string `json:"email"`
     Fenced bool `json:"fenced"`
     Active int `json:"active"`
@@ -528,7 +569,10 @@ type result struct {
 }
 
 func state(email string, u *userState) result {
+    outcomes:=make(map[string]writerOutcome,len(u.writerOutcomes))
+    for name,value:=range u.writerOutcomes {outcomes[name]=value}
     return result{
+        WriterOutcomes:outcomes,
         Email: email, Fenced: u.fenced, Active: len(u.active),
         Drained: u.closed && len(u.active) == 0 && u.writes == 0 && u.reads == 0 && u.stopping == 0,
         FinalMeterVerified: false, Refundable: false,

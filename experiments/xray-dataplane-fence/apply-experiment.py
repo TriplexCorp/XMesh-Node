@@ -488,6 +488,9 @@ func (w *dsWorker) Proxy() proxy.Inbound {''',
             buf.ReleaseMulti(mb)
             return err
         }
+        return xmeshdrain.ObserveChargedWrite(w.ExperimentalEmail,w.ExperimentalDirection,int64(mb.Len()),func() error {
+            return w.Writer.WriteMultiBuffer(mb)
+        })
     } else {
         w.Counter.Add(int64(mb.Len()))
     }

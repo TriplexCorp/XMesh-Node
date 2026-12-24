@@ -253,6 +253,10 @@ def exercise(binary, root, stack, *, resets):
     assert proof["fenced"] and proof["drained"] and proof["active"] == 0
     assert proof["finalMeterVerified"] is False and proof["refundable"] is False
     cp = proof["observedCheckpoint"]
+    # DispatchLink may use a reader for uplink. Downlink must always
+    # pass the scoped writer. Check every reported alias and direction.
+    outcomes = proof["writerOutcomes"]
+    assert "writerOutcomes" not in cp
     assert lab.verify_live_runtime(cp, processes[0].pid)
     assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
     assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
@@ -263,6 +267,16 @@ def exercise(binary, root, stack, *, resets):
     assert sorted(row["email"] for row in rows) == sorted(ALIASES)
     for direction in ("uplinkBytes", "downlinkBytes"):
         assert sum(row[direction] for row in rows) == cp[direction]
+    charges = {f"user>>>{row['email']}>>>traffic>>>{direction}": row[direction + "Bytes"]
+               for row in rows for direction in ("uplink", "downlink")}
+    assert outcomes.keys() <= charges.keys()
+    for alias in ALIASES:
+        assert f"user>>>{alias}>>>traffic>>>downlink" in outcomes
+    for name, result in outcomes.items():
+        assert result["invalid"] is False
+        assert result["returnedBytes"] > 0 and result["uncertainBytes"] >= 0
+        assert result["returnedBytes"] + result["uncertainBytes"] == charges[name], (name, result, charges)
+    print("NONFINAL scoped writer outcomes reconciled", len(outcomes))
     for i, alias in enumerate(ALIASES):
         row = next(item for item in rows if item["email"] == alias)
         direction = ("uplink", "downlink")[i]
@@ -281,6 +295,7 @@ def exercise(binary, root, stack, *, resets):
             assert lab.query_direction_counters(binary, api, row["email"]) == {
                 key: row[key + "Bytes"] for key in ("uplink", "downlink")}
     replay = lab.request_fence(control, lab.EMAIL_A, revocation)
+    assert replay["writerOutcomes"] == outcomes
     assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
     assert replay["finalMeterVerified"] is False and replay["refundable"] is False
     probe(*pairs[2])
