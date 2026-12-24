@@ -14,6 +14,8 @@ on:
       - 'tests/quota_v2_live_receiver_drain.py'
       - 'tests/quota_v2_writer_outcomes.patch'
       - 'tests/quota_v2_outcome_archive.go.txt'
+      - 'tests/quota_v2_outcome_binding.py'
+      - 'tests/test_quota_v2_outcome_binding.py'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
   push:
@@ -31,6 +33,8 @@ on:
       - 'tests/quota_v2_live_receiver_drain.py'
       - 'tests/quota_v2_writer_outcomes.patch'
       - 'tests/quota_v2_outcome_archive.go.txt'
+      - 'tests/quota_v2_outcome_binding.py'
+      - 'tests/test_quota_v2_outcome_binding.py'
       - 'experiments/quota-v2-physical-stop/cap_install.py'
       - '.github/workflows/xray-dataplane-fence-experiment.yml'
 permissions:
@@ -60,6 +64,7 @@ jobs:
           python3 experiments/xray-dataplane-fence/test_meter_floor.py
           python3 experiments/xray-dataplane-fence/test_runtime_identity_docker.py
           python3 experiments/xray-dataplane-fence/test_signed_nonfinal_observation.py
+          python3 tests/test_quota_v2_outcome_binding.py
       - name: Checkout EXACT official Xray v26.10.31 commit
         run: |
           git clone --filter=blob:none --no-checkout https://github.com/XTLS/Xray-core.git .experimental-xray

@@ -350,7 +350,7 @@
  type Writer interface {""",
 --- a/tests/quota_v2_live_receiver_drain.py
 +++ b/tests/quota_v2_live_receiver_drain.py
-@@ -170,7 +170,91 @@
+@@ -170,7 +170,93 @@
      return None
  
  
@@ -382,6 +382,8 @@
 +    assert saved["checkpoint"] == cp and cp["refundableBytes"] == 0
 +    assert cp["finalMeterVerified"] is False and cp["drained"] is True
 +    assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
++    from quota_v2_outcome_binding import validate_archive
++    validate_archive(records[archive], cp)
 +    assert len(saved["reads"]) == len(saved["writes"]) == 2
 +    if expected is not None:
 +        assert saved["reads"] == expected["readerOutcomes"]
@@ -443,7 +445,7 @@
      listener = stack.enter_context(socket.socket())
      listener.bind((LOCAL, 0))
      listener.listen(4)
-@@ -187,6 +271,9 @@
+@@ -187,6 +273,9 @@
          if name == "server":
              env.update(XMESH_EXPERIMENTAL_DRAIN="1", XMESH_EXPERIMENTAL_SCOPED_INBOUNDS=",".join(TAGS),
                         XMESH_EXPERIMENTAL_DRAIN_SOCKET=str(control), XMESH_EXPERIMENTAL_OBSERVED_DIR=str(root))
@@ -453,7 +455,7 @@
          proc = subprocess.Popen([binary, "run", "-config", str(path)], env=env, stdout=subprocess.DEVNULL)
          stack.callback(stop, proc)
          processes.append(proc)
-@@ -206,6 +293,9 @@
+@@ -206,6 +295,9 @@
  
      # For each direction independently prove the difference between
      # a transport precharge and a prefix consumed by the application.
@@ -463,7 +465,7 @@
      gaps = []
      for i, direction in enumerate(("uplink", "downlink")):
          gap = 0
-@@ -253,6 +343,11 @@
+@@ -253,6 +345,11 @@
      assert proof["fenced"] and proof["drained"] and proof["active"] == 0
      assert proof["finalMeterVerified"] is False and proof["refundable"] is False
      cp = proof["observedCheckpoint"]
@@ -475,7 +477,7 @@
      assert lab.verify_live_runtime(cp, processes[0].pid)
      assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
      assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
-@@ -263,6 +358,22 @@
+@@ -263,6 +360,22 @@
      assert sorted(row["email"] for row in rows) == sorted(ALIASES)
      for direction in ("uplinkBytes", "downlinkBytes"):
          assert sum(row[direction] for row in rows) == cp[direction]
@@ -498,7 +500,7 @@
      for i, alias in enumerate(ALIASES):
          row = next(item for item in rows if item["email"] == alias)
          direction = ("uplink", "downlink")[i]
-@@ -281,10 +392,14 @@
+@@ -281,10 +394,14 @@
              assert lab.query_direction_counters(binary, api, row["email"]) == {
                  key: row[key + "Bytes"] for key in ("uplink", "downlink")}
      replay = lab.request_fence(control, lab.EMAIL_A, revocation)
@@ -513,7 +515,7 @@
      print("PASS: live two-alias drain, receiver prefixes, stable replay, second user isolated, no refund")
      return True
  
-@@ -303,3 +418,6 @@
+@@ -303,3 +420,6 @@
                      break
          else:
              raise AssertionError(f"no stable live checkpoint (resets={resets})")
