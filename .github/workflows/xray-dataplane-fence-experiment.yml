@@ -138,8 +138,8 @@ jobs:
             cp tests/quota_v2_meter_delivery_test.go.txt xray/app/xmeshdrain/writer_pipe_test.go
             cd xray
             go test -race ./app/xmeshdrain
-            go test -race ./app/xmeshdrain -run '^TestChargedWrite' -count=20
-            go test -race ./app/dispatcher -run TestExperimental -count=5
+            go test -race ./app/xmeshdrain -run '^TestCharged' -count=20
+            go test -race ./common/buf ./app/dispatcher -run TestExperimental -count=5
             CGO_ENABLED=0 go build -trimpath -o "$lab/writer-xray" ./main
             cd "$lab"
             timeout 100s python3 tests/quota_v2_live_receiver_drain.py "$lab/writer-xray"

@@ -1,14 +1,15 @@
 --- a/experiments/xray-dataplane-fence/xmeshdrain.go.txt
 +++ b/experiments/xray-dataplane-fence/xmeshdrain.go.txt
-@@ -159,6 +159,7 @@
+@@ -159,6 +159,8 @@
      // Count all in-flight per-user metered writes. New writes are rejected
      // atomically once the admission fence is active.
      writes int
 +    writerOutcomes map[string]writerOutcome
++    readerOutcomes map[string]readerOutcome
      // Per exact inbound email + direction; unrelated active traffic cannot
      // authorize a direct StatsService mutation or wrong-direction write.
      meterOps map[string]int
-@@ -509,7 +510,47 @@
+@@ -509,7 +511,97 @@
      completeUserIfIdleLocked(u)
  }
  
@@ -51,19 +52,72 @@
 +    Invalid bool `json:"invalid"`
 +}
 +
++// Charged buffers may remain parked after a timed read. Claim records
++// permission to pass a buffer to the next layer, never peer receipt.
++type readerOutcome struct {
++    ChargedBytes uint64 `json:"chargedBytes"`
++    ClaimedBytes uint64 `json:"claimedBytes"`
++    Invalid bool `json:"invalid"`
++}
++
++func ObserveChargedRead(email string, n int64) {
++    if !enabled || email=="" || n==0 {return}
++    name:=rawMeterName(email,"uplink")
++    gate.Lock()
++    defer gate.Unlock()
++    u:=ensureUser(canonicalMeterUser(email))
++    if u.reads<=0 || u.meterOps[name]<=0 {
++        panic("experimental xmesh drain: read result outside active operation")
++    }
++    if u.readerOutcomes==nil {u.readerOutcomes=make(map[string]readerOutcome)}
++    v:=u.readerOutcomes[name]
++    if n<0 || uint64(n)>^uint64(0)-v.ChargedBytes {
++        v.Invalid=true
++    } else {
++        v.ChargedBytes+=uint64(n)
++    }
++    u.readerOutcomes[name]=v
++}
++
++// Serialize the claim with fence installation. A late waiter leaves
++// the charged-but-unclaimed balance frozen even after a fence replay.
++func ClaimMeterRead(email string, n int64) bool {
++    if !enabled || email=="" {return false}
++    name:=rawMeterName(email,"uplink")
++    gate.Lock()
++    defer gate.Unlock()
++    u:=gate.users[canonicalMeterUser(email)]
++    if u==nil || u.fenced || u.historicDebtUnresolved {return false}
++    if n==0 {return true}
++    if u.readerOutcomes==nil {u.readerOutcomes=make(map[string]readerOutcome)}
++    v:=u.readerOutcomes[name]
++    if v.Invalid || n<0 || uint64(n)>v.ChargedBytes-v.ClaimedBytes {
++        v.Invalid=true
++        u.readerOutcomes[name]=v
++        return false
++    }
++    v.ClaimedBytes+=uint64(n)
++    u.readerOutcomes[name]=v
++    return true
++}
++
  type result struct {
++    ReaderOutcomes map[string]readerOutcome `json:"readerOutcomes,omitempty"`
 +    WriterOutcomes map[string]writerOutcome `json:"writerOutcomes,omitempty"`
      Email string `json:"email"`
      Fenced bool `json:"fenced"`
      Active int `json:"active"`
-@@ -528,7 +569,10 @@
+@@ -528,7 +620,13 @@
  }
  
  func state(email string, u *userState) result {
++    readers:=make(map[string]readerOutcome,len(u.readerOutcomes))
++    for name,value:=range u.readerOutcomes {readers[name]=value}
 +    outcomes:=make(map[string]writerOutcome,len(u.writerOutcomes))
 +    for name,value:=range u.writerOutcomes {outcomes[name]=value}
      return result{
 +        WriterOutcomes:outcomes,
++        ReaderOutcomes:readers,
          Email: email, Fenced: u.fenced, Active: len(u.active),
          Drained: u.closed && len(u.active) == 0 && u.writes == 0 && u.reads == 0 && u.stopping == 0,
          FinalMeterVerified: false, Refundable: false,
@@ -86,7 +140,7 @@
      Finish(second)
      RouteFinish(second)
      Finish(ctx(14))
-@@ -682,3 +683,83 @@
+@@ -682,3 +683,109 @@
          t.Fatal("read admission reopened after drain")
      }
  }
@@ -170,9 +224,48 @@
 +        t.Fatalf("pipe outcome: %+v %v",got,err)
 +    }
 +}
++
++func CheckReadTestGate(t *testing.T, claimed bool) {
++    t.Helper()
++    const email="xmesh-u1--vless-main"
++    ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
++    defer cancel()
++    got,err:=fence(ctx,email)
++    want:=readerOutcome{ChargedBytes:9}
++    if claimed {want.ClaimedBytes=9}
++    if err!=nil || !got.Drained || got.FinalMeterVerified || got.Refundable ||
++        len(got.ReaderOutcomes)!=1 || got.ReaderOutcomes[rawMeterName(email,"uplink")]!=want {
++        t.Fatalf("read outcome: %+v %v",got,err)
++    }
++}
++
++func TestChargedReadRejectsUnbackedClaim(t *testing.T) {
++    resetGate()
++    const email="xmesh-u1--vless-main"
++    if !BeginMeterRead(email) {t.Fatal("read refused")}
++    ObserveChargedRead(email,9)
++    EndMeterRead(email)
++    if !ClaimMeterRead(email,9) || ClaimMeterRead(email,9) {t.Fatal("duplicate claim")}
++    got,err:=fence(context.Background(),email)
++    v:=got.ReaderOutcomes[rawMeterName(email,"uplink")]
++    if err!=nil || !v.Invalid || v.ClaimedBytes!=9 || got.Refundable || got.FinalMeterVerified {t.Fatal(got,err)}
++}
 --- a/experiments/xray-dataplane-fence/apply-experiment.py
 +++ b/experiments/xray-dataplane-fence/apply-experiment.py
-@@ -488,6 +488,9 @@
+@@ -345,6 +345,12 @@
+                     link.Reader.(*buf.TimeoutWrapperReader).ExperimentalEnd = func() {
+                         xmeshdrain.EndMeterRead(email)
+                     }
++                    link.Reader.(*buf.TimeoutWrapperReader).ExperimentalCharged = func(n int64) {
++                        xmeshdrain.ObserveChargedRead(email,n)
++                    }
++                    link.Reader.(*buf.TimeoutWrapperReader).ExperimentalClaim = func(n int64) bool {
++                        return xmeshdrain.ClaimMeterRead(email,n)
++                    }
+                     link.Reader.(*buf.TimeoutWrapperReader).ExperimentalMayDeliver = func() bool {
+                         return xmeshdrain.MayDeliverMeterRead(email)
+                     }
+@@ -488,6 +494,9 @@
              buf.ReleaseMulti(mb)
              return err
          }
@@ -182,25 +275,80 @@
      } else {
          w.Counter.Add(int64(mb.Len()))
      }
+@@ -705,6 +714,8 @@
+         '\tExperimentalMu sync.Mutex\n'
+         '\tExperimentalBegin func() bool\n'
+         '\tExperimentalEnd func()\n'
++        '\tExperimentalCharged func(int64)\n'
++        '\tExperimentalClaim func(int64) bool\n'
+         '\tExperimentalMayDeliver func() bool\n}',
+     )
+     reader_source = replace_once(
+@@ -722,7 +733,7 @@
+             r.done = nil
+             mb, err := r.mb, r.err
+             r.mb, r.err = nil, nil
+-            if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() {
++            if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() || (r.ExperimentalClaim != nil && !r.ExperimentalClaim(int64(mb.Len()))) {
+                 ReleaseMulti(mb)
+                 return nil, io.EOF
+             }
+@@ -738,7 +749,7 @@
+             ReleaseMulti(mb)
+             return nil, chargeErr
+         }
+-        if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() {
++        if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() || (r.ExperimentalClaim != nil && !r.ExperimentalClaim(int64(mb.Len()))) {
+             ReleaseMulti(mb)
+             return nil, io.EOF
+         }
+@@ -780,7 +791,7 @@
+             r.done = nil
+             mb, err := r.mb, r.err
+             r.mb, r.err = nil, nil
+-            if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() {
++            if r.ExperimentalMayDeliver == nil || !r.ExperimentalMayDeliver() || (r.ExperimentalClaim != nil && !r.ExperimentalClaim(int64(mb.Len()))) {
+                 ReleaseMulti(mb)
+                 return nil, io.EOF
+             }
+@@ -802,7 +813,10 @@
+     if !ok || audited == nil {
+         panic("experimental Xray timed meter lacks trusted counter method")
+     }
+-    return xmeshquota.TryCharge(audited.ExperimentalAddMetered, int64(mb.Len()))
++    n:=int64(mb.Len())
++    if err:=xmeshquota.TryCharge(audited.ExperimentalAddMetered, n);err!=nil {return err}
++    if r.ExperimentalCharged!=nil {r.ExperimentalCharged(n)}
++    return nil
+ }
+ 
+ type Writer interface {""",
 --- a/tests/quota_v2_live_receiver_drain.py
 +++ b/tests/quota_v2_live_receiver_drain.py
-@@ -253,6 +253,10 @@
+@@ -253,6 +253,11 @@
      assert proof["fenced"] and proof["drained"] and proof["active"] == 0
      assert proof["finalMeterVerified"] is False and proof["refundable"] is False
      cp = proof["observedCheckpoint"]
 +    # DispatchLink may use a reader for uplink. Downlink must always
 +    # pass the scoped writer. Check every reported alias and direction.
 +    outcomes = proof["writerOutcomes"]
-+    assert "writerOutcomes" not in cp
++    reads = proof["readerOutcomes"]
++    assert "readerOutcomes" not in cp and "writerOutcomes" not in cp
      assert lab.verify_live_runtime(cp, processes[0].pid)
      assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
      assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
-@@ -263,6 +267,16 @@
+@@ -263,6 +268,22 @@
      assert sorted(row["email"] for row in rows) == sorted(ALIASES)
      for direction in ("uplinkBytes", "downlinkBytes"):
          assert sum(row[direction] for row in rows) == cp[direction]
 +    charges = {f"user>>>{row['email']}>>>traffic>>>{direction}": row[direction + "Bytes"]
 +               for row in rows for direction in ("uplink", "downlink")}
++    assert set(reads).isdisjoint(outcomes)
++    assert set(reads) | set(outcomes) == set(charges)
++    for name, result in reads.items():
++        assert name.endswith(">>>uplink") and result["invalid"] is False
++        assert 0 < result["claimedBytes"] <= result["chargedBytes"] == charges[name], (name, result, charges)
++    print("NONFINAL covered reader and writer counters", len(reads), len(outcomes))
 +    assert outcomes.keys() <= charges.keys()
 +    for alias in ALIASES:
 +        assert f"user>>>{alias}>>>traffic>>>downlink" in outcomes
@@ -212,17 +360,18 @@
      for i, alias in enumerate(ALIASES):
          row = next(item for item in rows if item["email"] == alias)
          direction = ("uplink", "downlink")[i]
-@@ -281,6 +295,7 @@
+@@ -281,6 +302,8 @@
              assert lab.query_direction_counters(binary, api, row["email"]) == {
                  key: row[key + "Bytes"] for key in ("uplink", "downlink")}
      replay = lab.request_fence(control, lab.EMAIL_A, revocation)
++    assert replay["readerOutcomes"] == reads
 +    assert replay["writerOutcomes"] == outcomes
      assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
      assert replay["finalMeterVerified"] is False and replay["refundable"] is False
      probe(*pairs[2])
 --- a/tests/quota_v2_meter_delivery_test.go.txt
 +++ b/tests/quota_v2_meter_delivery_test.go.txt
-@@ -1,17 +1,33 @@
+@@ -1,17 +1,34 @@
 -package dispatcher
 +package xmeshdrain_test
  
@@ -230,10 +379,11 @@
  	"errors"
  	"io"
  	"testing"
- 
++	"time"
++
 +	"github.com/xtls/xray-core/app/dispatcher"
 +	"github.com/xtls/xray-core/app/xmeshdrain"
-+
+ 
  	"github.com/xtls/xray-core/common/buf"
  )
  
@@ -258,7 +408,7 @@
  	const payload = "123456789"
  	for _, tc := range []struct {
  		name   string
-@@ -29,8 +45,9 @@
+@@ -29,8 +46,9 @@
  			reader, out := io.Pipe()
  			defer reader.Close()
  			defer out.Close()
@@ -270,7 +420,7 @@
  				Counter: counter, Writer: buf.NewWriter(out),
  				ExperimentalEmail: "xmesh-u1--vless-main", ExperimentalDirection: "downlink",
  			}
-@@ -70,6 +87,7 @@
+@@ -70,7 +88,51 @@
  			if counter.charged != int64(len(payload)) {
  				t.Fatalf("conservative charge changed: charged=%d received=%d", counter.charged, n)
  			}
@@ -278,3 +428,47 @@
  			t.Logf("charged=%d received=%d", counter.charged, n)
  		})
  	}
+ }
++
++func TestChargedReadTimedFence(t *testing.T) {
++	const email = "xmesh-u1--vless-main"
++	for _, claim := range []bool{false, true} {
++		xmeshdrain.ResetWriterTestGate()
++		src, dst := io.Pipe()
++		defer src.Close()
++		defer dst.Close()
++		done := make(chan struct{})
++		counter := &experimentalWriterCounter{}
++		r := &buf.TimeoutWrapperReader{
++			Reader: buf.NewReader(src), Counter: counter,
++			ExperimentalBegin: func() bool { return xmeshdrain.BeginMeterRead(email) },
++			ExperimentalEnd: func() { xmeshdrain.EndMeterRead(email); close(done) },
++			ExperimentalCharged: func(n int64) { xmeshdrain.ObserveChargedRead(email, n) },
++			ExperimentalMayDeliver: func() bool { return xmeshdrain.MayDeliverMeterRead(email) },
++			ExperimentalClaim: func(n int64) bool { return xmeshdrain.ClaimMeterRead(email, n) },
++		}
++		if mb, err := r.ReadMultiBufferTimeout(time.Millisecond); mb != nil || err != nil {
++			t.Fatalf("initial timeout: %v %v", mb, err)
++		}
++		go func() {
++			_, _ = dst.Write([]byte("123456789"))
++			dst.Close()
++		}()
++		select {
++		case <-done:
++		case <-time.After(3*time.Second):
++			t.Fatal("unaccounted timed read")
++		}
++		if counter.charged != 9 { t.Fatal(counter.charged) }
++		if claim {
++			mb, err := r.ReadMultiBuffer()
++			if err != nil || mb.Len() != 9 { t.Fatalf("claim: %v %v", mb, err) }
++			buf.ReleaseMulti(mb)
++		}
++		xmeshdrain.CheckReadTestGate(t, claim)
++		if mb, err := r.ReadMultiBuffer(); mb != nil || err != io.EOF {
++			t.Fatalf("post-fence delivery: %v %v", mb, err)
++		}
++		xmeshdrain.CheckReadTestGate(t, claim)
++	}
++}
