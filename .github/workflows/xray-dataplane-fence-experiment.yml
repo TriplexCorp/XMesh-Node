@@ -135,6 +135,7 @@ jobs:
             git apply --check tests/quota_v2_writer_outcomes.patch
             git apply tests/quota_v2_writer_outcomes.patch
             python3 experiments/xray-dataplane-fence/apply-experiment.py "$lab/xray"
+            cp tests/quota_v2_meter_delivery_test.go.txt xray/app/xmeshdrain/writer_pipe_test.go
             cd xray
             go test -race ./app/xmeshdrain
             go test -race ./app/xmeshdrain -run '^TestChargedWrite' -count=20

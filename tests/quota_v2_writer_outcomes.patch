@@ -86,7 +86,7 @@
      Finish(second)
      RouteFinish(second)
      Finish(ctx(14))
-@@ -682,3 +683,66 @@
+@@ -682,3 +683,83 @@
          t.Fatal("read admission reopened after drain")
      }
  }
@@ -153,6 +153,23 @@
 +    v:=got.WriterOutcomes[rawMeterName(email,"uplink")]
 +    if err!=nil || !v.Invalid || got.FinalMeterVerified || got.Refundable {t.Fatalf("overflow: %+v %v",v,err)}
 +}
++
++// Only compiled into the external dispatcher integration test.
++func ResetWriterTestGate() { resetGate() }
++
++func CheckWriterTestGate(t *testing.T, full bool) {
++    t.Helper()
++    const email="xmesh-u1--vless-main"
++    ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
++    defer cancel()
++    got,err:=fence(ctx,email)
++    want:=writerOutcome{UncertainBytes:9}
++    if full {want=writerOutcome{ReturnedBytes:9}}
++    if err!=nil || !got.Drained || got.FinalMeterVerified || got.Refundable ||
++        len(got.WriterOutcomes)!=1 || got.WriterOutcomes[rawMeterName(email,"downlink")]!=want {
++        t.Fatalf("pipe outcome: %+v %v",got,err)
++    }
++}
 --- a/experiments/xray-dataplane-fence/apply-experiment.py
 +++ b/experiments/xray-dataplane-fence/apply-experiment.py
 @@ -488,6 +488,9 @@
@@ -203,3 +220,61 @@
      assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
      assert replay["finalMeterVerified"] is False and replay["refundable"] is False
      probe(*pairs[2])
+--- a/tests/quota_v2_meter_delivery_test.go.txt
++++ b/tests/quota_v2_meter_delivery_test.go.txt
+@@ -1,17 +1,33 @@
+-package dispatcher
++package xmeshdrain_test
+ 
+ import (
+ 	"errors"
+ 	"io"
+ 	"testing"
+ 
++	"github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/xmeshdrain"
++
+ 	"github.com/xtls/xray-core/common/buf"
+ )
+ 
++type experimentalWriterCounter struct {
++	charged int64
++}
++
++func (c *experimentalWriterCounter) Value() int64 { return c.charged }
++func (c *experimentalWriterCounter) Set(n int64) int64 {
++	old := c.charged
++	c.charged = n
++	return old
++}
++func (c *experimentalWriterCounter) Add(n int64) int64 { return c.Set(c.charged + n) }
++func (c *experimentalWriterCounter) ExperimentalAddMetered(n int64) int64 { return c.Add(n) }
++
+ // A charge reserves the entire write before it reaches the transport. Even
+ // after WriteMultiBuffer returns, that charge cannot prove how much arrived.
+ // Use a synchronous pipe so the reader controls the exact cutoff without sleeps.
+-func TestExperimentalMeterChargeIsNotDelivery(t *testing.T) {
++func TestChargedWritePipeOutcomes(t *testing.T) {
+ 	const payload = "123456789"
+ 	for _, tc := range []struct {
+ 		name   string
+@@ -29,8 +45,9 @@
+ 			reader, out := io.Pipe()
+ 			defer reader.Close()
+ 			defer out.Close()
+-			counter := &experimentalWriterCounter{limit: int64(len(payload))}
+-			writer := &SizeStatWriter{
++			xmeshdrain.ResetWriterTestGate()
++			counter := &experimentalWriterCounter{}
++			writer := &dispatcher.SizeStatWriter{
+ 				Counter: counter, Writer: buf.NewWriter(out),
+ 				ExperimentalEmail: "xmesh-u1--vless-main", ExperimentalDirection: "downlink",
+ 			}
+@@ -70,6 +87,7 @@
+ 			if counter.charged != int64(len(payload)) {
+ 				t.Fatalf("conservative charge changed: charged=%d received=%d", counter.charged, n)
+ 			}
++			xmeshdrain.CheckWriterTestGate(t, tc.cutoff == len(payload))
+ 			t.Logf("charged=%d received=%d", counter.charged, n)
+ 		})
+ 	}
