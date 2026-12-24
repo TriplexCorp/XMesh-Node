@@ -1,0 +1,205 @@
+--- a/experiments/xray-dataplane-fence/xmeshdrain.go.txt
++++ b/experiments/xray-dataplane-fence/xmeshdrain.go.txt
+@@ -159,6 +159,7 @@
+     // Count all in-flight per-user metered writes. New writes are rejected
+     // atomically once the admission fence is active.
+     writes int
++    writerOutcomes map[string]writerOutcome
+     // Per exact inbound email + direction; unrelated active traffic cannot
+     // authorize a direct StatsService mutation or wrong-direction write.
+     meterOps map[string]int
+@@ -509,7 +510,47 @@
+     completeUserIfIdleLocked(u)
+ }
+ 
++// ObserveChargedWrite runs only after a successful precharge, inside the
++// BeginMeterWrite/EndMeterWrite interval. MultiBuffer returns no prefix
++// length. On error or panic the entire input length is uncertain. Even a
++// nil error says nothing about the remote application's consumption.
++func ObserveChargedWrite(email,direction string, size int64, downstream func() error) (err error) {
++    if !enabled || email=="" {return downstream()}
++    name:=rawMeterName(email,direction)
++    returned:=false
++    defer func(){
++        gate.Lock()
++        defer gate.Unlock()
++        u:=ensureUser(canonicalMeterUser(email))
++        if u.writes<=0 || u.meterOps[name]<=0 {
++            panic("experimental xmesh drain: write result outside active operation")
++        }
++        if u.writerOutcomes==nil {u.writerOutcomes=make(map[string]writerOutcome)}
++        v:=u.writerOutcomes[name]
++        if size<0 || uint64(size)>^uint64(0)-v.ReturnedBytes-v.UncertainBytes {
++            v.Invalid=true
++        } else if returned && err==nil {
++            v.ReturnedBytes+=uint64(size)
++        } else {
++            v.UncertainBytes+=uint64(size)
++        }
++        u.writerOutcomes[name]=v
++    }()
++    err=downstream()
++    returned=true
++    return err
++}
++
++// Process-local diagnostics only. Never include these in the durable
++// observed checkpoint, signed scope, quota balance or refund decisions.
++type writerOutcome struct {
++    ReturnedBytes uint64 `json:"returnedBytes"`
++    UncertainBytes uint64 `json:"uncertainBytes"`
++    Invalid bool `json:"invalid"`
++}
++
+ type result struct {
++    WriterOutcomes map[string]writerOutcome `json:"writerOutcomes,omitempty"`
+     Email string `json:"email"`
+     Fenced bool `json:"fenced"`
+     Active int `json:"active"`
+@@ -528,7 +569,10 @@
+ }
+ 
+ func state(email string, u *userState) result {
++    outcomes:=make(map[string]writerOutcome,len(u.writerOutcomes))
++    for name,value:=range u.writerOutcomes {outcomes[name]=value}
+     return result{
++        WriterOutcomes:outcomes,
+         Email: email, Fenced: u.fenced, Active: len(u.active),
+         Drained: u.closed && len(u.active) == 0 && u.writes == 0 && u.reads == 0 && u.stopping == 0,
+         FinalMeterVerified: false, Refundable: false,
+--- a/experiments/xray-dataplane-fence/xmeshdrain_test.go.txt
++++ b/experiments/xray-dataplane-fence/xmeshdrain_test.go.txt
+@@ -6,6 +6,7 @@
+     "encoding/json"
+     "errors"
+     "os"
++    "reflect"
+     "strings"
+     "sync"
+     "testing"
+@@ -327,7 +328,7 @@
+         t.Fatalf("unrelated user was blocked: %v",err)
+     }
+     again,err := fence(deadline,"user-a")
+-    if err != nil || again != info { t.Fatalf("non-idempotent: %+v %v",again,err) }
++    if err != nil || !reflect.DeepEqual(again,info) { t.Fatalf("non-idempotent: %+v %v",again,err) }
+     Finish(second)
+     RouteFinish(second)
+     Finish(ctx(14))
+@@ -682,3 +683,66 @@
+         t.Fatal("read admission reopened after drain")
+     }
+ }
++
++func TestChargedWriteOutcomeBeforeDrain(t *testing.T) {
++    resetGate()
++    const main="xmesh-u101--vless-main"
++    const cdn="xmesh-u101--vless-cdn"
++    cutoff:=errors.New("partial downstream failure")
++    started:=make(chan struct{})
++    release:=make(chan struct{})
++    done:=make(chan error,1)
++    ctx,cancel:=context.WithTimeout(context.Background(),3*time.Second)
++    defer cancel()
++    write:=func(email,dir string,n int64,fn func()error) error {
++        if err:=BeginMeterWrite(email,dir);err!=nil{return err}
++        defer EndMeterWrite(email,dir)
++        return ObserveChargedWrite(email,dir,n,fn)
++    }
++    go func(){
++        done<-write(cdn,"downlink",9,func()error{
++            close(started)
++            select {case <-release:return cutoff;case <-ctx.Done():return ctx.Err()}
++        })
++    }()
++    select {case <-started:case <-ctx.Done():t.Fatal(ctx.Err())}
++    if err:=write(main,"uplink",17,func()error{return nil});err!=nil {t.Fatal(err)}
++    if err:=write(cdn,"downlink",3,func()error{return nil});err!=nil {t.Fatal(err)}
++    func(){
++        defer func(){if recover()!="failure" {t.Fatal("transport panic was lost")}}()
++        _=write(main,"downlink",4,func()error{panic("failure")})
++    }()
++    stopped,stop:=context.WithCancel(ctx)
++    stop()
++    if _,err:=fence(stopped,main);err!=context.Canceled {t.Fatalf("early drain: %v",err)}
++    if err:=write(cdn,"downlink",10,func()error{t.Fatal("late write admitted");return nil});err!=errFenced {t.Fatal(err)}
++    close(release)
++    select {case err:=<-done:if err!=cutoff {t.Fatal(err)};case <-ctx.Done():t.Fatal(ctx.Err())}
++    for i:=0;i<2;i++ {
++        got,err:=fence(ctx,main)
++        if err!=nil || !got.Drained || got.FinalMeterVerified || got.Refundable ||
++            len(got.WriterOutcomes)!=3 ||
++            got.WriterOutcomes[rawMeterName(main,"uplink")]!=(writerOutcome{ReturnedBytes:17}) ||
++            got.WriterOutcomes[rawMeterName(main,"downlink")]!=(writerOutcome{UncertainBytes:4}) ||
++            got.WriterOutcomes[rawMeterName(cdn,"downlink")]!=(writerOutcome{ReturnedBytes:3,UncertainBytes:9}) {
++            t.Fatalf("unstable writer outcomes: %+v %v",got,err)
++        }
++        delete(got.WriterOutcomes,rawMeterName(main,"uplink"))
++    }
++}
++
++func TestChargedWriteOverflowInvalidatesDiagnostic(t *testing.T) {
++    resetGate()
++    const email="xmesh-u202--vless-main"
++    for _,n:=range []int64{1<<63-1,1<<63-1,2,1} {
++        if err:=BeginMeterWrite(email,"uplink");err!=nil {t.Fatal(err)}
++        err:=ObserveChargedWrite(email,"uplink",n,func()error{return nil})
++        EndMeterWrite(email,"uplink")
++        if err!=nil {t.Fatal(err)}
++    }
++    ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
++    defer cancel()
++    got,err:=fence(ctx,email)
++    v:=got.WriterOutcomes[rawMeterName(email,"uplink")]
++    if err!=nil || !v.Invalid || got.FinalMeterVerified || got.Refundable {t.Fatalf("overflow: %+v %v",v,err)}
++}
+--- a/experiments/xray-dataplane-fence/apply-experiment.py
++++ b/experiments/xray-dataplane-fence/apply-experiment.py
+@@ -488,6 +488,9 @@
+             buf.ReleaseMulti(mb)
+             return err
+         }
++        return xmeshdrain.ObserveChargedWrite(w.ExperimentalEmail,w.ExperimentalDirection,int64(mb.Len()),func() error {
++            return w.Writer.WriteMultiBuffer(mb)
++        })
+     } else {
+         w.Counter.Add(int64(mb.Len()))
+     }
+--- a/tests/quota_v2_live_receiver_drain.py
++++ b/tests/quota_v2_live_receiver_drain.py
+@@ -253,6 +253,10 @@
+     assert proof["fenced"] and proof["drained"] and proof["active"] == 0
+     assert proof["finalMeterVerified"] is False and proof["refundable"] is False
+     cp = proof["observedCheckpoint"]
++    # DispatchLink may use a reader for uplink. Downlink must always
++    # pass the scoped writer. Check every reported alias and direction.
++    outcomes = proof["writerOutcomes"]
++    assert "writerOutcomes" not in cp
+     assert lab.verify_live_runtime(cp, processes[0].pid)
+     assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
+     assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
+@@ -263,6 +267,16 @@
+     assert sorted(row["email"] for row in rows) == sorted(ALIASES)
+     for direction in ("uplinkBytes", "downlinkBytes"):
+         assert sum(row[direction] for row in rows) == cp[direction]
++    charges = {f"user>>>{row['email']}>>>traffic>>>{direction}": row[direction + "Bytes"]
++               for row in rows for direction in ("uplink", "downlink")}
++    assert outcomes.keys() <= charges.keys()
++    for alias in ALIASES:
++        assert f"user>>>{alias}>>>traffic>>>downlink" in outcomes
++    for name, result in outcomes.items():
++        assert result["invalid"] is False
++        assert result["returnedBytes"] > 0 and result["uncertainBytes"] >= 0
++        assert result["returnedBytes"] + result["uncertainBytes"] == charges[name], (name, result, charges)
++    print("NONFINAL scoped writer outcomes reconciled", len(outcomes))
+     for i, alias in enumerate(ALIASES):
+         row = next(item for item in rows if item["email"] == alias)
+         direction = ("uplink", "downlink")[i]
+@@ -281,6 +295,7 @@
+             assert lab.query_direction_counters(binary, api, row["email"]) == {
+                 key: row[key + "Bytes"] for key in ("uplink", "downlink")}
+     replay = lab.request_fence(control, lab.EMAIL_A, revocation)
++    assert replay["writerOutcomes"] == outcomes
+     assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
+     assert replay["finalMeterVerified"] is False and replay["refundable"] is False
+     probe(*pairs[2])
