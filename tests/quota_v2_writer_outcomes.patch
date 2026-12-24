@@ -44,7 +44,7 @@
 +    return err
 +}
 +
-+// Process-local diagnostics only. Never include these in the durable
++// Lab diagnostics only. Never include these in the durable
 +// observed checkpoint, signed scope, quota balance or refund decisions.
 +type writerOutcome struct {
 +    ReturnedBytes uint64 `json:"returnedBytes"`
@@ -121,6 +121,31 @@
          Email: email, Fenced: u.fenced, Active: len(u.active),
          Drained: u.closed && len(u.active) == 0 && u.writes == 0 && u.reads == 0 && u.stopping == 0,
          FinalMeterVerified: false, Refundable: false,
+@@ -680,6 +778,14 @@
+         return
+     }
+     snapshot.ObservedCheckpoint = &observedRecord
++    if err:=persistOutcome(gate.journalDir,snapshot);err!=nil {
++        http.Error(w,"outcome archive rejected: "+err.Error(),http.StatusConflict)
++        return
++    }
++    if os.Getenv("GITHUB_ACTIONS")=="true" && os.Getenv("XMESH_TEST_LOSE_OUTCOME_ACK")=="1" {
++        _=syscall.Kill(os.Getpid(),syscall.SIGKILL)
++        panic("disposable outcome crash failed")
++    }
+     _ = json.NewEncoder(w).Encode(snapshot)
+ }
+ 
+@@ -699,6 +805,9 @@
+     // journal. The file still does not authorize refunds.
+     dir:=os.Getenv("XMESH_EXPERIMENTAL_OBSERVED_DIR")
+     if err:=lockExperimentalInstance(dir);err!=nil {panic(err)}
++    if err:=checkOutcomeArchives(dir);err!=nil {
++        panic(fmt.Sprintf("outcome recovery rejected: %v",err))
++    }
+     if err := configureObservedCheckpoint(dir); err != nil {
+         panic(err)
+     }
 --- a/experiments/xray-dataplane-fence/xmeshdrain_test.go.txt
 +++ b/experiments/xray-dataplane-fence/xmeshdrain_test.go.txt
 @@ -6,6 +6,7 @@
@@ -325,7 +350,120 @@
  type Writer interface {""",
 --- a/tests/quota_v2_live_receiver_drain.py
 +++ b/tests/quota_v2_live_receiver_drain.py
-@@ -253,6 +253,11 @@
+@@ -170,7 +170,91 @@
+     return None
+ 
+ 
+-def exercise(binary, root, stack, *, resets):
++def restart_check(binary, root, stack, control, env, server, revocation, expected=None):
++    import signal
++    from test_xray_patched_crash import wait_replaced_socket
++
++    if expected is None:
++        # The lab server kills itself after the durable link but before HTTP.
++        try:
++            lab.request_fence(control, lab.EMAIL_A, revocation)
++        except (ValueError, ConnectionResetError):
++            pass
++        else:
++            raise AssertionError("unexpected acknowledgement before crash")
++    else:
++        server.kill()
++    assert server.wait(timeout=8) == -signal.SIGKILL
++    digest = hashlib.sha256(lab.EMAIL_A_USER_KEY.encode()).hexdigest()
++    marker = root / f"fence-{digest}.json"
++    journal = root / f"observed-{digest}.json"
++    archive = root / f"observed-{digest}.json.outcomes"
++    records = {p: p.read_bytes() for p in (marker, journal, archive)}
++    saved = json.loads(records[archive])
++    cp = json.loads(records[journal])
++    assert archive.stat().st_mode & 0o777 == 0o600
++    assert saved["version"] == 1 and saved["settlementEligible"] is False
++    assert saved["checkpoint"] == cp and cp["refundableBytes"] == 0
++    assert cp["finalMeterVerified"] is False and cp["drained"] is True
++    assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
++    assert len(saved["reads"]) == len(saved["writes"]) == 2
++    if expected is not None:
++        assert saved["reads"] == expected["readerOutcomes"]
++        assert saved["writes"] == expected["writerOutcomes"]
++        assert cp == expected["observedCheckpoint"]
++    else:
++        assert cp["uplinkBytes"] == 258 and cp["downlinkBytes"] == 256
++
++    env = env.copy()
++    env.pop("XMESH_TEST_LOSE_OUTCOME_ACK", None)
++    cmd = [binary, "run", "-config", str(root / "server.json")]
++    if expected is None:
++        # Each damaged copy must be refused specifically by archive validation.
++        def refused():
++            child = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
++                                   stderr=subprocess.STDOUT, timeout=10)
++            assert child.returncode != 0 and b"outcome recovery rejected" in child.stdout
++
++        archive.unlink()
++        refused()
++        archive.write_bytes(records[archive])
++        archive.chmod(0o600)
++        pending = root / ".outcomes-pending-test"
++        pending.write_bytes(records[archive])
++        refused()
++        pending.unlink()
++        raw = records[archive]
++        stale = cp["runtimeId"].encode()
++        other = b"0" * 64 if stale != b"0" * 64 else b"1" * 64
++        for bad in (raw[:-4], raw.replace(stale, other),
++                    raw.replace(b'"settlementEligible":false', b'"settlementEligible":true'),
++                    b'{"version":1,' + raw[1:]):
++            assert bad != raw
++            archive.write_bytes(bad)
++            refused()
++            assert archive.read_bytes() == bad
++        archive.write_bytes(raw)
++
++    replacement = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL)
++    stack.callback(stop, replacement)
++    wait_replaced_socket(control, replacement)
++    try:
++        lab.verify_live_runtime(cp, replacement.pid)
++    except ValueError as exc:
++        assert "not the independently verified live process" in str(exc)
++    else:
++        raise AssertionError("old checkpoint attributed to a fresh Xray")
++    for _ in range(2):
++        refusal = lab.request_fence(control, lab.EMAIL_A, revocation, expected_status=409)
++        assert b"checkpoint" in refusal and b"writerOutcomes" not in refusal
++    assert b"durable fence" in lab.request_fence(
++        control, lab.EMAIL_A, str(uuid.uuid4()), expected_status=409)
++    assert replacement.poll() is None
++    assert all(p.read_bytes() == data for p, data in records.items())
++    print("PASS: recovered nonfinal archive, stale runtime denied, lostAck=", expected is None)
++
++
++def exercise(binary, root, stack, *, resets, lose_ack=False):
+     listener = stack.enter_context(socket.socket())
+     listener.bind((LOCAL, 0))
+     listener.listen(4)
+@@ -187,6 +271,9 @@
+         if name == "server":
+             env.update(XMESH_EXPERIMENTAL_DRAIN="1", XMESH_EXPERIMENTAL_SCOPED_INBOUNDS=",".join(TAGS),
+                        XMESH_EXPERIMENTAL_DRAIN_SOCKET=str(control), XMESH_EXPERIMENTAL_OBSERVED_DIR=str(root))
++            if lose_ack:
++                env["XMESH_TEST_LOSE_OUTCOME_ACK"] = "1"
++            server_env = env.copy()
+         proc = subprocess.Popen([binary, "run", "-config", str(path)], env=env, stdout=subprocess.DEVNULL)
+         stack.callback(stop, proc)
+         processes.append(proc)
+@@ -206,6 +293,9 @@
+ 
+     # For each direction independently prove the difference between
+     # a transport precharge and a prefix consumed by the application.
++    if lose_ack:
++        restart_check(binary, root, stack, control, server_env, processes[0], str(uuid.uuid4()))
++        return True
+     gaps = []
+     for i, direction in enumerate(("uplink", "downlink")):
+         gap = 0
+@@ -253,6 +343,11 @@
      assert proof["fenced"] and proof["drained"] and proof["active"] == 0
      assert proof["finalMeterVerified"] is False and proof["refundable"] is False
      cp = proof["observedCheckpoint"]
@@ -337,7 +475,7 @@
      assert lab.verify_live_runtime(cp, processes[0].pid)
      assert all(cp[k] == v for k, v in lab.test_lease_scope(lab.EMAIL_A, revocation).items())
      assert cp["finalMeterVerified"] is False and cp["refundableBytes"] == 0
-@@ -263,6 +268,22 @@
+@@ -263,6 +358,22 @@
      assert sorted(row["email"] for row in rows) == sorted(ALIASES)
      for direction in ("uplinkBytes", "downlinkBytes"):
          assert sum(row[direction] for row in rows) == cp[direction]
@@ -360,7 +498,7 @@
      for i, alias in enumerate(ALIASES):
          row = next(item for item in rows if item["email"] == alias)
          direction = ("uplink", "downlink")[i]
-@@ -281,6 +302,8 @@
+@@ -281,10 +392,14 @@
              assert lab.query_direction_counters(binary, api, row["email"]) == {
                  key: row[key + "Bytes"] for key in ("uplink", "downlink")}
      replay = lab.request_fence(control, lab.EMAIL_A, revocation)
@@ -369,6 +507,19 @@
      assert replay["observedCheckpoint"] == cp and journal.read_bytes() == original
      assert replay["finalMeterVerified"] is False and replay["refundable"] is False
      probe(*pairs[2])
+     assert all(p.poll() is None for p in processes)
++    if resets:
++        restart_check(binary, root, stack, control, server_env, processes[0], revocation, proof)
+     print("PASS: live two-alias drain, receiver prefixes, stable replay, second user isolated, no refund")
+     return True
+ 
+@@ -303,3 +418,6 @@
+                     break
+         else:
+             raise AssertionError(f"no stable live checkpoint (resets={resets})")
++
++    with tempfile.TemporaryDirectory(prefix="xmesh-ack-") as directory, ExitStack() as stack:
++        exercise(sys.argv[1], Path(directory), stack, resets=False, lose_ack=True)
 --- a/tests/quota_v2_meter_delivery_test.go.txt
 +++ b/tests/quota_v2_meter_delivery_test.go.txt
 @@ -1,17 +1,34 @@
